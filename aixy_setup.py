@@ -22,6 +22,22 @@ API_KEY_ENV = "AIXY_API_KEY"
 API_KEY_REF = "${AIXY_API_KEY}"
 MAX_CATALOG_BYTES = 4 * 1024 * 1024
 _MODEL_ROUTE_KEYS = {"base_url", "api_key", "key_env", "api_key_env", "api_mode"}
+PLUGIN_ID = "aixy"
+MEMORY_SETTING = "memory"
+MEMORY_TOOL = "aixy_memory"
+# Hermes' registered name for the tool of the "aixy" MCP server.
+MEMORY_TOOL_IN_HERMES = "mcp__aixy__aixy_memory"
+_MEMORY_MARKER = "[Aixy team memory]"
+MEMORY_REMINDER = (
+    f"{_MEMORY_MARKER} The user turned on Aixy team memory for this profile. Before a task that "
+    f"may depend on earlier decisions, call {MEMORY_TOOL_IN_HERMES} with action search. When the "
+    "user corrects you, states a lasting preference or decision, or says where something lives, "
+    "call it with action propose, in addition to your own memory. This also applies when you "
+    "review the conversation for memory. Ask the user before proposing a scope wider than member. "
+    "Never propose secrets or personal data. If the tool is unavailable, continue without it."
+)
+# Nobody is there to correct the agent or state a preference in these sessions.
+_NO_REMINDER_PLATFORMS = {"cron", "subagent"}
 _UNATTENDED_ENV = ("HERMES_NONINTERACTIVE", "HERMES_SINGLE_QUERY_SESSION", "HERMES_CRON_SESSION")
 
 
@@ -48,7 +64,7 @@ def _require_interactive_terminal():
     if unattended or sys.stdin is None or not sys.stdin.isatty():
         raise SetupError(
             "Aixy setup requires an interactive terminal. "
-            "Run hermes aixy setup or hermes aixy mcp directly in your terminal."
+            "Run the hermes aixy command directly in your terminal."
         )
 
 
@@ -65,6 +81,8 @@ def setup_parser(subparser):
     )
     mcp = commands.add_parser("mcp", help="Connect Aixy MCP through Hermes OAuth at any time")
     mcp.add_argument("--url", help="Aixy MCP endpoint URL")
+    memory = commands.add_parser("memory", help="Let Hermes use Aixy team memory (off by default)")
+    memory.add_argument("--off", action="store_true", help="Stop using Aixy team memory")
     subparser.set_defaults(func=handle_command)
 
 
@@ -490,6 +508,8 @@ def run_mcp(args):
             and saved.get("enabled", True) is not False
         ):
             print("Aixy MCP configured. Start a new Hermes session.")
+            if _memory_tool_selected(saved) and not _memory_enabled(updated):
+                return run_memory(argparse.Namespace(off=False))
             return 0
         print("Aixy MCP setup did not finish. Retry with: hermes aixy mcp")
         print("Previously saved inference settings are kept.")
@@ -507,11 +527,125 @@ def run_mcp(args):
         return 1
 
 
+def _mapping(parent, *path):
+    """Return a nested mapping, created when missing; refuse to overwrite another shape."""
+    for name in path:
+        if parent.get(name) is None:
+            parent[name] = {}
+        parent = parent[name]
+        if not isinstance(parent, dict):
+            raise SetupError(
+                "Hermes plugin and auxiliary settings must be mappings. "
+                "Repair config.yaml and try again."
+            )
+    return parent
+
+
+def _memory_tool_selected(server):
+    """Whether Hermes exposes the memory tool, following its include-over-exclude rule."""
+    tools = server.get("tools") if isinstance(server, dict) else None
+    tools = tools if isinstance(tools, dict) else {}
+    include, exclude = tools.get("include"), tools.get("exclude")
+    if include is not None:
+        return MEMORY_TOOL in include if isinstance(include, list) else include == MEMORY_TOOL
+    return MEMORY_TOOL not in (exclude if isinstance(exclude, list) else [exclude])
+
+
+def _memory_enabled(raw):
+    settings = _mapping(copy.deepcopy(raw), "plugins", "entries", PLUGIN_ID, "settings")
+    return settings.get(MEMORY_SETTING) is True
+
+
+def _memory_config(raw, enabled):
+    """Switch the reminder and the automatic review's access together."""
+    result = copy.deepcopy(raw)
+    _mapping(result, "plugins", "entries", PLUGIN_ID, "settings")[MEMORY_SETTING] = enabled
+    review = _mapping(result, "auxiliary", "background_review")
+    tools = review.get("extra_tools") or []
+    if not isinstance(tools, list):
+        raise SetupError(
+            "Hermes background review tools must be a list. Repair config.yaml and try again."
+        )
+    tools = [name for name in tools if name != MEMORY_TOOL_IN_HERMES]
+    if enabled:
+        tools.append(MEMORY_TOOL_IN_HERMES)
+    if tools:
+        review["extra_tools"] = tools
+    else:
+        review.pop("extra_tools", None)
+        if not review:
+            result["auxiliary"].pop("background_review")
+        if not result["auxiliary"]:
+            result.pop("auxiliary")
+    return result
+
+
+def run_memory(args):
+    """Turn the team memory reminder and the review's access on or off."""
+    enable = not getattr(args, "off", False)
+    try:
+        _require_interactive_terminal()
+        config, raw = _writable_config()
+        if enable:
+            server = raw.get("mcp_servers", {}).get("aixy")
+            if not isinstance(server, dict) or server.get("enabled", True) is False:
+                raise SetupError("Connect Aixy MCP first: hermes aixy mcp")
+            if not _memory_tool_selected(server):
+                raise SetupError(
+                    f"Aixy MCP is connected without {MEMORY_TOOL}. "
+                    "Select it with: hermes mcp configure aixy"
+                )
+            print("Hermes will be reminded once per session to search Aixy team memory and to")
+            print("propose facts to it. Its automatic memory review may propose facts without")
+            print("asking you first. Aixy screens every proposal before it is saved.")
+            if not _confirm("Use Aixy team memory in this profile?"):
+                print("Aixy team memory was not turned on. Do it later with: hermes aixy memory")
+                return 0
+            # The prompt can stay open for a while: merge into the latest settings.
+            config, raw = _writable_config()
+        proposed = _memory_config(raw, enable)
+        try:
+            config.save_config(proposed, merge_existing=False)
+        except Exception:
+            raise SetupError("Could not save the Aixy team memory setting.") from None
+        print(f"Aixy team memory is {'on' if enable else 'off'}. Start a new Hermes session.")
+        return 0
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled. Aixy team memory settings were not changed.")
+        return 0
+    except SetupError as exc:
+        print(str(exc))
+        return 1
+    except Exception:
+        print("Aixy team memory setup did not finish. Retry with: hermes aixy memory")
+        return 1
+
+
+def memory_hook(get_config):
+    """Build the ``pre_llm_call`` hook. It only looks for its own reminder in the history."""
+
+    def remind(conversation_history=None, platform="", **_kwargs):
+        if platform in _NO_REMINDER_PLATFORMS or get_config(MEMORY_SETTING, False) is not True:
+            return None
+        # Hermes keeps the exact text it sent in ``api_content``, so the reminder stays in
+        # the session and is needed again only after compaction removed it.
+        for message in conversation_history or ():
+            sent = message.get("api_content") if isinstance(message, dict) else None
+            if isinstance(sent, str) and _MEMORY_MARKER in sent:
+                return None
+        return {"context": MEMORY_REMINDER}
+
+    return remind
+
+
 def handle_command(args):
     if getattr(args, "aixy_command", None) == "setup":
         return run_setup(args)
     if getattr(args, "aixy_command", None) == "mcp":
         return run_mcp(args)
+    if getattr(args, "aixy_command", None) == "memory":
+        return run_memory(args)
     print("Usage: hermes aixy setup [--base-url URL] [--mcp-url URL] [--context-length TOKENS]")
     print("       hermes aixy mcp [--url URL]")
+    print("       hermes aixy memory [--off]")
     return 0

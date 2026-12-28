@@ -243,6 +243,34 @@ class NativeHermesContractTests(unittest.TestCase):
             self.metadata.get_model_context_length(MODEL, config_context_length=96000), 96000
         )
 
+    def test_team_memory_hook_and_review_access_follow_the_saved_choice(self):
+        plugins = importlib.import_module("hermes_cli.plugins")
+        review = importlib.import_module("agent.background_review")
+        reader = SimpleNamespace(
+            _memory_enabled=True,
+            _user_profile_enabled=True,
+        )
+
+        def saved_state():
+            settings = plugins._plugin_settings_entry(self.config.load_config_readonly(), "aixy")
+            hook = self.setup.memory_hook(
+                lambda key, default: ((settings or {}).get("settings") or {}).get(key, default)
+            )
+            _, extra = review._review_tool_whitelist(
+                reader, self.config.load_config_readonly()["auxiliary"]["background_review"]
+            )
+            return hook(conversation_history=[], platform="cli"), extra
+
+        self.assertIn("pre_llm_call", plugins.VALID_HOOKS)
+        self.assertEqual(saved_state(), (None, set()))
+        for enabled, expected in (
+            (True, ({"context": self.setup.MEMORY_REMINDER}, {self.setup.MEMORY_TOOL_IN_HERMES})),
+            (False, (None, set())),
+        ):
+            raw = self.config.require_readable_config_before_write()
+            self.config.save_config(self.setup._memory_config(raw, enabled), merge_existing=False)
+            self.assertEqual(saved_state(), expected)
+
     @staticmethod
     def completion():
         return {

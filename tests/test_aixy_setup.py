@@ -85,6 +85,9 @@ class PluginRegistrationTests(unittest.TestCase):
         config.require_readable_config_before_write.assert_not_called()
         config.save_config.assert_not_called()
         config.save_env_value_secure.assert_not_called()
+        # The hook is registered without reading its setting; it does so when a turn starts.
+        context.get_config.assert_not_called()
+        self.assertEqual(context.register_hook.call_args.args[0], "pre_llm_call")
         registration = context.register_cli_command.call_args.kwargs
         self.assertEqual(registration["name"], "aixy")
         parser = argparse.ArgumentParser()
@@ -94,6 +97,146 @@ class PluginRegistrationTests(unittest.TestCase):
         self.assertEqual(arguments.aixy_command, "mcp")
         self.assertEqual(arguments.url, DEFAULT_MCP)
         self.assertIs(arguments.func, registration["handler_fn"])
+
+
+class TeamMemoryHookTests(unittest.TestCase):
+    def remind(self, enabled=True, **kwargs):
+        hook = setup.memory_hook(lambda key, default: {"memory": enabled}.get(key, default))
+        # Hermes adds keyword arguments over time, so the hook must accept unknown ones.
+        return hook(session_id="s", user_message="hi", is_first_turn=True, **kwargs)
+
+    def test_is_silent_until_the_user_turns_it_on(self):
+        for value in (False, None, "true", 1):
+            self.assertIsNone(self.remind(value, conversation_history=[], platform="cli"))
+        self.assertIsNone(setup.memory_hook(lambda _key, default: default)())
+
+    def test_reminds_once_and_again_only_after_compaction_removed_it(self):
+        context = self.remind(conversation_history=[{"role": "user", "content": "hi"}])["context"]
+        self.assertIn("mcp__aixy__aixy_memory", context)
+        kept = [{"role": "user", "content": "hi", "api_content": "hi\n\n" + context}, "odd row"]
+        self.assertIsNone(self.remind(conversation_history=kept))
+        compacted = [{"role": "user", "content": "summary", "api_content": None}]
+        self.assertEqual(self.remind(conversation_history=compacted), {"context": context})
+
+    def test_scheduled_jobs_and_subagents_get_no_reminder(self):
+        for platform in ("cron", "subagent"):
+            self.assertIsNone(self.remind(conversation_history=[], platform=platform))
+
+
+class TeamMemoryCommandTests(unittest.TestCase):
+    CONNECTED = {"mcp_servers": {"aixy": {"url": DEFAULT_MCP, "auth": "oauth"}}}
+
+    def setUp(self):
+        terminal = patch.object(setup.sys.stdin, "isatty", return_value=True)
+        terminal.start()
+        self.addCleanup(terminal.stop)
+        unattended = patch.dict(setup.os.environ, dict.fromkeys(setup._UNATTENDED_ENV, "0"))
+        unattended.start()
+        self.addCleanup(unattended.stop)
+
+    def run_memory(self, initial, answers=("y",), off=False):
+        config = FakeHermesConfig(initial)
+        output = io.StringIO()
+        with patch.object(setup, "_config_module", return_value=config):
+            with patch("builtins.input", side_effect=answers), contextlib.redirect_stdout(output):
+                code = setup.run_memory(argparse.Namespace(off=off))
+        return config, code, output.getvalue()
+
+    def test_on_then_off_restores_the_original_configuration(self):
+        initial = {**self.CONNECTED, "display": {"compact": True}}
+        config, code, _ = self.run_memory(initial)
+        self.assertEqual(code, 0)
+        self.assertIs(config.state["plugins"]["entries"]["aixy"]["settings"]["memory"], True)
+        self.assertEqual(
+            config.state["auxiliary"]["background_review"]["extra_tools"],
+            ["mcp__aixy__aixy_memory"],
+        )
+        config, code, _ = self.run_memory(config.state, answers=(), off=True)
+        self.assertEqual(code, 0)
+        self.assertIs(config.state.pop("plugins")["entries"]["aixy"]["settings"]["memory"], False)
+        self.assertEqual(config.state, initial)
+
+    def test_other_review_tools_and_plugin_settings_are_kept(self):
+        initial = {
+            **self.CONNECTED,
+            "plugins": {"enabled": ["aixy"], "entries": {"other": {"settings": {"a": 1}}}},
+            "auxiliary": {"background_review": {"model": "m", "extra_tools": ["other_tool"]}},
+        }
+        config, _, _ = self.run_memory(initial)
+        config, _, _ = self.run_memory(config.state)
+        review = config.state["auxiliary"]["background_review"]
+        self.assertEqual(review["extra_tools"], ["other_tool", "mcp__aixy__aixy_memory"])
+        config, _, _ = self.run_memory(config.state, answers=(), off=True)
+        self.assertEqual(config.state["auxiliary"], initial["auxiliary"])
+        self.assertEqual(config.state["plugins"]["entries"]["other"], {"settings": {"a": 1}})
+        self.assertEqual(config.state["plugins"]["enabled"], ["aixy"])
+
+    def test_no_is_the_default_and_changes_nothing(self):
+        config, code, output = self.run_memory(self.CONNECTED, answers=("",))
+        self.assertEqual(code, 0)
+        config.save_config.assert_not_called()
+        self.assertIn("without\nasking you first", output)
+
+    def test_refuses_without_a_connected_server_or_a_selected_tool(self):
+        def server(**extra):
+            return {"mcp_servers": {"aixy": {"url": DEFAULT_MCP, **extra}}}
+
+        for initial, hint in (
+            ({}, "hermes aixy mcp"),
+            (server(enabled=False), "hermes aixy mcp"),
+            (server(tools={"include": ["aixy_skills"]}), "hermes mcp configure aixy"),
+            (server(tools={"include": []}), "hermes mcp configure aixy"),
+            (server(tools={"exclude": ["aixy_memory"]}), "hermes mcp configure aixy"),
+        ):
+            with self.subTest(initial=initial):
+                config, code, output = self.run_memory(initial, answers=())
+                self.assertEqual(code, 1)
+                self.assertIn(hint, output)
+                config.save_config.assert_not_called()
+
+    def test_unsupported_shapes_are_never_overwritten(self):
+        for section in (
+            {"plugins": ["aixy"]},
+            {"plugins": {"entries": {"aixy": "on"}}},
+            {"auxiliary": {"background_review": {"extra_tools": "tool"}}},
+        ):
+            with self.subTest(section=section):
+                config, code, _ = self.run_memory({**self.CONNECTED, **section})
+                self.assertEqual(code, 1)
+                config.save_config.assert_not_called()
+
+    def test_requires_a_terminal(self):
+        with patch.object(setup.sys.stdin, "isatty", return_value=False):
+            config, code, _ = self.run_memory(self.CONNECTED)
+        self.assertEqual(code, 1)
+        config.require_readable_config_before_write.assert_not_called()
+
+    def test_successful_mcp_setup_offers_memory_only_when_it_can_work(self):
+        for tools, enabled, offered in (
+            (None, False, True),
+            ({"include": ["aixy_memory"]}, False, True),
+            ({"include": ["aixy_skills"]}, False, False),
+            (None, True, False),
+        ):
+            with self.subTest(tools=tools, enabled=enabled):
+                config = FakeHermesConfig(
+                    {"plugins": {"entries": {"aixy": {"settings": {"memory": enabled}}}}}
+                )
+                saved = {"url": DEFAULT_MCP, "auth": "oauth", "tools": tools}
+
+                def connect(_url, config=config, saved=saved):
+                    config.state["mcp_servers"] = {"aixy": saved}
+
+                with (
+                    patch.object(setup, "_config_module", return_value=config),
+                    patch.object(setup, "_native_mcp_add", side_effect=connect),
+                    patch("builtins.input", return_value="") as prompt,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    code = setup.run_mcp(argparse.Namespace(url=DEFAULT_MCP))
+                self.assertEqual(code, 0)
+                self.assertEqual(prompt.called, offered)
+                config.save_config.assert_not_called()
 
 
 class NativeMcpInvocationTests(unittest.TestCase):

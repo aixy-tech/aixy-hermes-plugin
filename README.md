@@ -8,7 +8,8 @@ Setup points a Hermes profile at your Aixy gateway and lets you choose a model f
 Model requests carry Hermes' conversation ID, so Aixy Activity can group them by session. Aixy MCP
 tools through browser OAuth are a separate, explicit choice.
 
-[Install](#install) · [Optional MCP](#optional-mcp) · [What setup changes](#what-setup-changes) ·
+[Install](#install) · [Optional MCP](#optional-mcp) ·
+[Optional team memory](#optional-team-memory) · [What setup changes](#what-setup-changes) ·
 [Aixy](https://aixy-gateway.com)
 
 Requires Hermes 0.22.5+ and an interactive terminal.
@@ -42,6 +43,20 @@ hermes aixy mcp
 
 Choose your tools, then start a new Hermes session.
 
+## Optional team memory
+
+[Aixy team memory](https://docs.aixy-gateway.com/agent-tools/team-memory) keeps facts your agents
+learn, such as corrections and decisions. After you connect MCP, setup offers to use it in Hermes.
+The default is **No**. To turn it on later, or off again:
+
+```bash
+hermes aixy memory
+hermes aixy memory --off
+```
+
+It needs the `aixy_memory` tool in your MCP selection and team memory turned on in your Aixy
+organization. Hermes' own memory keeps working as before.
+
 ## What setup changes
 
 - **Profile.** Setup reads and updates the selected Hermes profile.
@@ -54,7 +69,13 @@ Choose your tools, then start a new Hermes session.
   process environment, with unattended and YOLO flags disabled. It contacts your MCP endpoint and
   OAuth service and saves the connection settings and credentials through Hermes. Normal tool
   approvals remain in place.
-- **Nothing else.** The plugin only adds the `hermes aixy` commands: no hooks, no runtime tools, no
+- **Team memory, only if you opt in.** A `pre_llm_call` hook adds a short reminder to your message
+  once per session, and again if compaction removed it. It asks the model to search team memory and
+  propose facts. Hermes' automatic memory review may also call `aixy_memory`, so it can send facts
+  from a conversation to your Aixy organization without asking you first. Aixy screens each
+  proposal before it is saved. The hook looks in the session only for its own reminder and sends
+  nothing itself. Until you opt in, it does nothing.
+- **Nothing else.** The plugin adds the `hermes aixy` commands and that hook: no runtime tools, no
   separate telemetry or background services. Loading it never reads credentials, changes
   configuration, or connects to a service.
 

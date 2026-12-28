@@ -6,7 +6,8 @@ license: MIT
 kind: standalone
 requires_hermes: ">=0.22.5"
 provides_tools: []
-provides_hooks: []
+provides_hooks:
+  - pre_llm_call
 config_schema:
   api_key:
     type: secret
