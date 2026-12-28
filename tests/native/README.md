@@ -18,7 +18,7 @@ The native suite creates and removes a disposable `HERMES_HOME`, keeps `HOME` un
 credential environment variables, uses fake keys, and blocks DNS and outbound sockets before
 importing Hermes. Its test configuration disables Hermes' background environment probe.
 HTTP responses are simulated. It checks saved configuration and
-runtime resolution, main Chat/Responses builders, tool-call normalization, SDK SSE decoding and
+runtime resolution, the team memory hook and review access, main Chat/Responses builders, tool-call normalization, SDK SSE decoding and
 cache-stat extraction, auxiliary routing, conversation scope through compaction/reset, and context
 metadata/override/fallback behavior. An opaque route without metadata currently falls back to
 256,000 tokens in this Hermes version; use a verified explicit context override when needed.
